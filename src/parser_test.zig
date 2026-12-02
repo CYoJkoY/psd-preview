@@ -1,10 +1,16 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const parser = @import("psd/parser.zig");
 const packbits = parser.packbits_helpers;
 const color = parser.color_helpers;
+const thumbnail = @import("render/thumbnail.zig");
+const rendering = @import("render/rendering.zig");
+const wic = @import("render/wic.zig");
+const overlay = @import("render/overlay.zig");
 
 test {
     _ = @import("render/thumbnail.zig");
+    _ = @import("render/rendering.zig");
     _ = @import("com/abi.zig");
 }
 
@@ -16,6 +22,63 @@ fn appendInt(comptime T: type, list: *std.ArrayList(u8), value: T) !void {
 
 fn appendFloat32(list: *std.ArrayList(u8), value: f32) !void {
     try appendInt(u32, list, @bitCast(value));
+}
+
+fn adler32(data: []const u8) u32 {
+    const modulus: u32 = 65521;
+    var low: u32 = 1;
+    var high: u32 = 0;
+    for (data) |byte| {
+        low = (low + byte) % modulus;
+        high = (high + low) % modulus;
+    }
+    return (high << 16) | low;
+}
+
+/// Writes a zlib stream that stores `data` in uncompressed deflate blocks, so
+/// the ZIP tests do not depend on the behavioural details of the compressor.
+/// Unlike the rest of the file format, deflate lengths are little-endian and the
+/// Adler-32 trailer is big-endian.
+fn appendZlibStored(list: *std.ArrayList(u8), data: []const u8) !void {
+    const allocator = std.testing.allocator;
+    try list.appendSlice(allocator, &.{ 0x78, 0x01 });
+    var remaining = data;
+    while (true) {
+        const chunk = @min(remaining.len, 65535);
+        const is_final = chunk == remaining.len;
+        const length: u16 = @intCast(chunk);
+        try list.appendSlice(allocator, &.{
+            if (is_final) 0x01 else 0x00,
+            @truncate(length),
+            @truncate(length >> 8),
+            @truncate(~length),
+            @truncate(~length >> 8),
+        });
+        try list.appendSlice(allocator, remaining[0..chunk]);
+        remaining = remaining[chunk..];
+        if (is_final) break;
+    }
+    const checksum = adler32(data);
+    try list.appendSlice(allocator, &.{
+        @truncate(checksum >> 24),
+        @truncate(checksum >> 16),
+        @truncate(checksum >> 8),
+        @truncate(checksum),
+    });
+}
+
+/// Inverse of the 32-bit predictor: interleaved samples are split into four byte
+/// lanes and each row becomes the running difference of that planar row.
+fn encodePrediction32(allocator: std.mem.Allocator, row: []const u8, width: usize) ![]u8 {
+    var planar = try allocator.alloc(u8, width * 4);
+    defer allocator.free(planar);
+    for (0..width) |column| {
+        for (0..4) |lane| planar[lane * width + column] = row[column * 4 + lane];
+    }
+    const encoded = try allocator.alloc(u8, width * 4);
+    encoded[0] = planar[0];
+    for (1..width * 4) |index| encoded[index] = planar[index] -% planar[index - 1];
+    return encoded;
 }
 
 fn header(list: *std.ArrayList(u8), version: u16, channels: u16, height: u32, width: u32, depth: u16, mode: u16) !void {
@@ -38,6 +101,231 @@ fn finishSections(list: *std.ArrayList(u8), version: u16, resources: []const u8)
     } else {
         try appendInt(u64, list, 0);
     }
+}
+
+test "Lab composite decodes through the D50 reference path" {
+    var psd = std.ArrayList(u8).empty;
+    defer psd.deinit(std.testing.allocator);
+    try header(&psd, 1, 3, 1, 2, 8, 9);
+    try finishSections(&psd, 1, &.{});
+    try appendInt(u16, &psd, 0);
+    try psd.appendSlice(std.testing.allocator, &.{ 255, 138 });
+    try psd.appendSlice(std.testing.allocator, &.{ 128, 209 });
+    try psd.appendSlice(std.testing.allocator, &.{ 128, 198 });
+    var document = try parser.parse(std.testing.allocator, psd.items);
+    defer document.deinit();
+    try std.testing.expectEqual(@as(u16, 9), document.color_mode);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 255, 0, 0, 255, 255 }, document.pixels.?);
+}
+
+test "Lab 16-bit samples use their high byte" {
+    var psd = std.ArrayList(u8).empty;
+    defer psd.deinit(std.testing.allocator);
+    try header(&psd, 1, 3, 1, 1, 16, 9);
+    try finishSections(&psd, 1, &.{});
+    try appendInt(u16, &psd, 0);
+    try appendInt(u16, &psd, 0xff00);
+    try appendInt(u16, &psd, 0x8080);
+    try appendInt(u16, &psd, 0x8080);
+    var document = try parser.parse(std.testing.allocator, psd.items);
+    defer document.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 255 }, document.pixels.?);
+}
+
+test "duotone composite renders as grayscale" {
+    var psd = std.ArrayList(u8).empty;
+    defer psd.deinit(std.testing.allocator);
+    try header(&psd, 1, 1, 1, 2, 8, 8);
+    try finishSections(&psd, 1, &.{});
+    try appendInt(u16, &psd, 0);
+    try psd.appendSlice(std.testing.allocator, &.{ 40, 200 });
+    var document = try parser.parse(std.testing.allocator, psd.items);
+    defer document.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 40, 40, 40, 255, 200, 200, 200, 255 }, document.pixels.?);
+}
+
+test "multichannel composite uses the first channel as grayscale" {
+    var psd = std.ArrayList(u8).empty;
+    defer psd.deinit(std.testing.allocator);
+    try header(&psd, 1, 3, 1, 2, 8, 7);
+    try finishSections(&psd, 1, &.{});
+    try appendInt(u16, &psd, 0);
+    try psd.appendSlice(std.testing.allocator, &.{ 10, 20 });
+    try psd.appendSlice(std.testing.allocator, &.{ 255, 0 });
+    try psd.appendSlice(std.testing.allocator, &.{ 0, 255 });
+    var document = try parser.parse(std.testing.allocator, psd.items);
+    defer document.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 10, 10, 10, 255, 20, 20, 20, 255 }, document.pixels.?);
+}
+
+test "Lab rejects unverifiable depths and short channel counts" {
+    var deep = std.ArrayList(u8).empty;
+    defer deep.deinit(std.testing.allocator);
+    try header(&deep, 1, 3, 1, 1, 32, 9);
+    try finishSections(&deep, 1, &.{});
+    try appendInt(u16, &deep, 0);
+    try std.testing.expectError(error.UnsupportedColorMode, parser.parse(std.testing.allocator, deep.items));
+
+    var narrow = std.ArrayList(u8).empty;
+    defer narrow.deinit(std.testing.allocator);
+    try header(&narrow, 1, 2, 1, 1, 8, 9);
+    try finishSections(&narrow, 1, &.{});
+    try appendInt(u16, &narrow, 0);
+    try std.testing.expectError(error.InvalidChannelCount, parser.parse(std.testing.allocator, narrow.items));
+}
+
+/// Builds one `8BIM` resource block with a zero-length name.
+fn appendResource(list: *std.ArrayList(u8), id: u16, payload: []const u8) !void {
+    try list.appendSlice(std.testing.allocator, "8BIM");
+    try appendInt(u16, list, id);
+    try list.appendSlice(std.testing.allocator, &.{ 0, 0 });
+    try appendInt(u32, list, @intCast(payload.len));
+    try list.appendSlice(std.testing.allocator, payload);
+    if ((payload.len & 1) != 0) try list.append(std.testing.allocator, 0);
+}
+
+fn jpegThumbnailPayload(bytes: []const u8) !std.ArrayList(u8) {
+    var payload = std.ArrayList(u8).empty;
+    try appendInt(u32, &payload, 1);
+    try appendInt(u32, &payload, 8);
+    try appendInt(u32, &payload, 8);
+    try appendInt(u32, &payload, 24);
+    try appendInt(u32, &payload, @intCast(bytes.len));
+    try appendInt(u32, &payload, @intCast(bytes.len));
+    try appendInt(u16, &payload, 24);
+    try appendInt(u16, &payload, 1);
+    try payload.appendSlice(std.testing.allocator, bytes);
+    return payload;
+}
+
+fn rawThumbnailPayload(width: u32, height: u32, stride: u32, bytes_per_pixel: u16, pixels: []const u8) !std.ArrayList(u8) {
+    var payload = std.ArrayList(u8).empty;
+    try appendInt(u32, &payload, 0);
+    try appendInt(u32, &payload, width);
+    try appendInt(u32, &payload, height);
+    try appendInt(u32, &payload, stride);
+    try appendInt(u32, &payload, @intCast(pixels.len));
+    try appendInt(u32, &payload, @intCast(pixels.len));
+    try appendInt(u16, &payload, bytes_per_pixel);
+    try appendInt(u16, &payload, 1);
+    try payload.appendSlice(std.testing.allocator, pixels);
+    return payload;
+}
+
+test "Fant scaling is planned only when WIC can help" {
+    try std.testing.expect(wic.wantsFantScale(2048, 1024, 256, 128));
+    try std.testing.expect(!wic.wantsFantScale(256, 128, 256, 128));
+    try std.testing.expectEqual(wic.ScalePath.wic_fant, wic.planScale(2048, 1024, 256, 128, true));
+    // A host without the scaler keeps the nearest-neighbour resampler.
+    try std.testing.expectEqual(wic.ScalePath.nearest_neighbor, wic.planScale(2048, 1024, 256, 128, false));
+    // The fallback still produces the requested thumbnail geometry.
+    const fallback = thumbnail.thumbnailSize(2048, 1024, 256);
+    try std.testing.expectEqual(@as(u32, 256), fallback.width);
+    try std.testing.expectEqual(@as(u32, 128), fallback.height);
+}
+
+test "overlay text follows the parsed document header" {
+    var jpeg_payload = std.ArrayList(u8).empty;
+    defer jpeg_payload.deinit(std.testing.allocator);
+    try appendInt(u32, &jpeg_payload, 1);
+    try appendInt(u32, &jpeg_payload, 0);
+    try appendInt(u32, &jpeg_payload, 0);
+    try appendInt(u32, &jpeg_payload, 0);
+    try appendInt(u32, &jpeg_payload, 0);
+    try appendInt(u32, &jpeg_payload, 6);
+    try appendInt(u16, &jpeg_payload, 24);
+    try appendInt(u16, &jpeg_payload, 1);
+    try jpeg_payload.appendSlice(std.testing.allocator, "JPEG!!");
+    var resources = std.ArrayList(u8).empty;
+    defer resources.deinit(std.testing.allocator);
+    try appendResource(&resources, 0x040c, jpeg_payload.items);
+
+    var psd = std.ArrayList(u8).empty;
+    defer psd.deinit(std.testing.allocator);
+    try header(&psd, 2, 4, 4096, 8192, 16, 4);
+    try finishSections(&psd, 2, resources.items);
+    var document = try parser.parse(std.testing.allocator, psd.items);
+    defer document.deinit();
+    try std.testing.expectEqual(@as(u16, 4), document.channels);
+
+    var buffer: [128]u8 = undefined;
+    const text = try overlay.format(&buffer, overlay.infoFrom(document), overlay.zoomPercent(0.25));
+    try std.testing.expectEqualStrings("Size: 8192 x 4096\nMode: CMYK\nDepth: 16-bit\nZoom: 25%", text);
+}
+
+test "legacy 0x0409 raw thumbnail block yields the expected pixels" {
+    const allocator = std.testing.allocator;
+    const raw_pixels = [_]u8{
+        10, 20, 30, 40,  50,  60,  0, 0,
+        70, 80, 90, 100, 110, 120, 0, 0,
+    };
+    var payload = try rawThumbnailPayload(2, 2, 8, 24, &raw_pixels);
+    defer payload.deinit(allocator);
+    var resources = std.ArrayList(u8).empty;
+    defer resources.deinit(allocator);
+    try appendResource(&resources, 0x0409, payload.items);
+
+    var psd = std.ArrayList(u8).empty;
+    defer psd.deinit(allocator);
+    try header(&psd, 1, 3, 1, 1, 8, 3);
+    try finishSections(&psd, 1, resources.items);
+    var document = try parser.parse(allocator, psd.items);
+    defer document.deinit();
+    try std.testing.expectEqual(parser.Source.embedded_raw, document.source);
+    const raw = document.raw_thumbnail.?;
+    try std.testing.expectEqual(@as(u32, 2), raw.width);
+    try std.testing.expectEqual(@as(u32, 2), raw.height);
+    try std.testing.expectEqual(@as(u32, 8), raw.stride);
+    try std.testing.expectEqual(@as(u16, 24), raw.bytes_per_pixel);
+    const bgra = try thumbnail.bgrToBgra(allocator, raw.data, raw.width, raw.height, raw.stride, raw.bytes_per_pixel);
+    defer allocator.free(bgra);
+    try std.testing.expectEqualSlices(u8, &.{
+        10, 20, 30, 255, 40,  50,  60,  255,
+        70, 80, 90, 255, 100, 110, 120, 255,
+    }, bgra);
+}
+
+test "legacy thumbnail blocks lose to the JPEG block and reject bad strides" {
+    const allocator = std.testing.allocator;
+    const raw_pixels = [_]u8{ 1, 2, 3, 4, 5, 6, 0, 0 };
+    var payload = try rawThumbnailPayload(2, 1, 8, 24, &raw_pixels);
+    defer payload.deinit(allocator);
+
+    var jpeg_payload = std.ArrayList(u8).empty;
+    defer jpeg_payload.deinit(allocator);
+    try appendInt(u32, &jpeg_payload, 1);
+    try appendInt(u32, &jpeg_payload, 0);
+    try appendInt(u32, &jpeg_payload, 0);
+    try appendInt(u32, &jpeg_payload, 0);
+    try appendInt(u32, &jpeg_payload, 0);
+    try appendInt(u32, &jpeg_payload, 6);
+    try appendInt(u16, &jpeg_payload, 24);
+    try appendInt(u16, &jpeg_payload, 1);
+    try jpeg_payload.appendSlice(allocator, "JPEG!!");
+
+    var resources = std.ArrayList(u8).empty;
+    defer resources.deinit(allocator);
+    try appendResource(&resources, 0x0409, payload.items);
+    try appendResource(&resources, 0x040c, jpeg_payload.items);
+    var psd = std.ArrayList(u8).empty;
+    defer psd.deinit(allocator);
+    try header(&psd, 1, 3, 1, 1, 8, 3);
+    try finishSections(&psd, 1, resources.items);
+    var document = try parser.parse(allocator, psd.items);
+    defer document.deinit();
+    try std.testing.expectEqual(parser.Source.embedded_jpeg, document.source);
+
+    const narrow_stride = [_]u8{ 1, 2, 3, 4 };
+    var broken = try rawThumbnailPayload(2, 1, 4, 24, &narrow_stride);
+    defer broken.deinit(allocator);
+    var broken_resources = std.ArrayList(u8).empty;
+    defer broken_resources.deinit(allocator);
+    try appendResource(&broken_resources, 0x0409, broken.items);
+    var broken_psd = std.ArrayList(u8).empty;
+    defer broken_psd.deinit(allocator);
+    try header(&broken_psd, 1, 3, 1, 1, 8, 3);
+    try finishSections(&broken_psd, 1, broken_resources.items);
+    try std.testing.expectError(error.CorruptResource, parser.parse(allocator, broken_psd.items));
 }
 
 test "raw RGB composite becomes premultiplied BGRA" {
@@ -140,8 +428,8 @@ test "packbits rejects output overrun" {
     try std.testing.expectError(error.OutputOverflow, packbits.decodeRow(&.{ 2, 1, 2, 3 }, &output));
 }
 
-test "unsupported color modes fail closed" {
-    for ([_]u16{ 7, 8, 9 }) |mode| {
+test "unknown color modes fail closed" {
+    for ([_]u16{ 5, 6, 10 }) |mode| {
         var psd = std.ArrayList(u8).empty;
         defer psd.deinit(std.testing.allocator);
         try header(&psd, 1, 4, 1, 1, 8, mode);
@@ -210,4 +498,273 @@ test "truncated PSB layer section fails closed" {
 test "premultiply rounds correctly" {
     try std.testing.expectEqual(@as(u8, 1), color.premultiply(1, 128));
     try std.testing.expectEqual(@as(u8, 255), color.premultiply(255, 255));
+}
+
+test "ZIP compression inflates channel planes" {
+    var psd = std.ArrayList(u8).empty;
+    defer psd.deinit(std.testing.allocator);
+    try header(&psd, 1, 3, 1, 2, 8, 3);
+    try finishSections(&psd, 1, &.{});
+    try appendInt(u16, &psd, 2);
+    try appendZlibStored(&psd, &.{ 255, 0, 0, 255, 10, 30 });
+    var document = try parser.parse(std.testing.allocator, psd.items);
+    defer document.deinit();
+    try std.testing.expectEqual(parser.Source.composite, document.source);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 0, 255, 255, 30, 255, 0, 255 }, document.pixels.?);
+}
+
+test "ZIP prediction undoes byte deltas" {
+    var psd = std.ArrayList(u8).empty;
+    defer psd.deinit(std.testing.allocator);
+    try header(&psd, 1, 1, 1, 2, 8, 1);
+    try finishSections(&psd, 1, &.{});
+    try appendInt(u16, &psd, 3);
+    // 100 then 120 as running differences.
+    try appendZlibStored(&psd, &.{ 100, 20 });
+    var document = try parser.parse(std.testing.allocator, psd.items);
+    defer document.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 100, 100, 100, 255, 120, 120, 120, 255 }, document.pixels.?);
+}
+
+test "ZIP prediction undoes 16-bit sample deltas" {
+    var psd = std.ArrayList(u8).empty;
+    defer psd.deinit(std.testing.allocator);
+    try header(&psd, 1, 1, 1, 2, 16, 1);
+    try finishSections(&psd, 1, &.{});
+    try appendInt(u16, &psd, 3);
+    var payload = std.ArrayList(u8).empty;
+    defer payload.deinit(std.testing.allocator);
+    try appendInt(u16, &payload, 0x4000);
+    try appendInt(u16, &payload, 0x0001);
+    try appendZlibStored(&psd, payload.items);
+    var document = try parser.parse(std.testing.allocator, psd.items);
+    defer document.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 64, 64, 64, 255, 64, 64, 64, 255 }, document.pixels.?);
+}
+
+test "ZIP prediction undoes 32-bit plane deltas" {
+    const allocator = std.testing.allocator;
+    var planes = std.ArrayList(u8).empty;
+    defer planes.deinit(allocator);
+    var red_row = std.ArrayList(u8).empty;
+    defer red_row.deinit(allocator);
+    try appendFloat32(&red_row, 1.0);
+    try appendFloat32(&red_row, 0.0);
+    var green_row = std.ArrayList(u8).empty;
+    defer green_row.deinit(allocator);
+    try appendFloat32(&green_row, 0.0);
+    try appendFloat32(&green_row, 1.0);
+    const blue_row = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    const red_encoded = try encodePrediction32(allocator, red_row.items, 2);
+    defer allocator.free(red_encoded);
+    const green_encoded = try encodePrediction32(allocator, green_row.items, 2);
+    defer allocator.free(green_encoded);
+    const blue_encoded = try encodePrediction32(allocator, &blue_row, 2);
+    defer allocator.free(blue_encoded);
+    try planes.appendSlice(allocator, red_encoded);
+    try planes.appendSlice(allocator, green_encoded);
+    try planes.appendSlice(allocator, blue_encoded);
+
+    var psd = std.ArrayList(u8).empty;
+    defer psd.deinit(allocator);
+    try header(&psd, 1, 3, 1, 2, 32, 3);
+    try finishSections(&psd, 1, &.{});
+    try appendInt(u16, &psd, 3);
+    try appendZlibStored(&psd, planes.items);
+    var document = try parser.parse(allocator, psd.items);
+    defer document.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255, 0, 255, 0, 255 }, document.pixels.?);
+}
+
+test "ZIP without prediction keeps 32-bit samples interleaved" {
+    const allocator = std.testing.allocator;
+    var psd = std.ArrayList(u8).empty;
+    defer psd.deinit(allocator);
+    try header(&psd, 1, 3, 1, 1, 32, 3);
+    try finishSections(&psd, 1, &.{});
+    try appendInt(u16, &psd, 2);
+    var planes = std.ArrayList(u8).empty;
+    defer planes.deinit(allocator);
+    try appendFloat32(&planes, 1.0);
+    try appendFloat32(&planes, 0.0);
+    try appendFloat32(&planes, 0.0);
+    try appendZlibStored(&psd, planes.items);
+    var document = try parser.parse(allocator, psd.items);
+    defer document.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, document.pixels.?);
+}
+
+test "32-bit prediction follows the documented byte-planar delta" {
+    const allocator = std.testing.allocator;
+    // One 32-bit row with two samples (1.0 then 0.0). The stored layout is the
+    // four byte planes of the row, delta encoded against the previous byte of
+    // the same row (TIFF Technical Note 3, as in GIMP's decode_32_bit_predictor):
+    //   planes  3F 00 | 80 00 | 00 00 | 00 00
+    //   deltas  3F C1 | 80 80 | 00 00 | 00 00
+    // The bytes below are those hand-derived deltas, not output of the encoder
+    // helper used by the round-trip tests above.
+    var planes = [_]u8{ 0x3F, 0xC1, 0x80, 0x80, 0x00, 0x00, 0x00, 0x00 };
+    try parser.undoPrediction(allocator, &planes, 2, 1, 1, 8, 32);
+    try std.testing.expectEqualSlices(u8, &.{ 0x3F, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, &planes);
+}
+
+test "16-bit prediction adds big-endian sample deltas" {
+    const allocator = std.testing.allocator;
+    // 0x4001 followed by a delta of 0x0001, hand-written as big-endian bytes.
+    var planes = [_]u8{ 0x40, 0x01, 0x00, 0x01 };
+    try parser.undoPrediction(allocator, &planes, 2, 1, 1, 4, 16);
+    try std.testing.expectEqualSlices(u8, &.{ 0x40, 0x01, 0x40, 0x02 }, &planes);
+}
+
+test "corrupt ZIP data and unknown compression fail closed" {
+    var psd = std.ArrayList(u8).empty;
+    defer psd.deinit(std.testing.allocator);
+    try header(&psd, 1, 1, 1, 2, 8, 1);
+    try finishSections(&psd, 1, &.{});
+    try appendInt(u16, &psd, 2);
+    try psd.appendSlice(std.testing.allocator, "not a zlib stream");
+    try std.testing.expectError(error.CorruptZip, parser.parse(std.testing.allocator, psd.items));
+
+    var short = std.ArrayList(u8).empty;
+    defer short.deinit(std.testing.allocator);
+    try header(&short, 1, 1, 1, 2, 8, 1);
+    try finishSections(&short, 1, &.{});
+    try appendInt(u16, &short, 3);
+    try appendZlibStored(&short, &.{5});
+    try std.testing.expectError(error.CorruptZip, parser.parse(std.testing.allocator, short.items));
+
+    var unknown = std.ArrayList(u8).empty;
+    defer unknown.deinit(std.testing.allocator);
+    try header(&unknown, 1, 1, 1, 1, 8, 1);
+    try finishSections(&unknown, 1, &.{});
+    try appendInt(u16, &unknown, 4);
+    try std.testing.expectError(error.UnsupportedCompression, parser.parse(std.testing.allocator, unknown.items));
+}
+
+/// 8x8 solid red JPEG, 287 bytes. It is stored as an escaped literal so the test
+/// suite needs no binary fixture, stays ASCII, and cannot be mangled by line
+/// ending normalisation.
+const red_jpeg_fixture =
+    "\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01" ++
+    "\x00\x01\x00\x00\xff\xdb\x00C\x00\x10\x0b\x0c\x0e\x0c\x0a\x10" ++
+    "\x0e\x0d\x0e\x12\x11\x10\x13\x18(\x1a\x18\x16\x16\x181#" ++
+    "%\x1d(:3=<9387@H\x5cN@" ++
+    "DWE78PmQW_bghg>M" ++
+    "qypdx\x5cegc\xff\xdb\x00C\x01\x11\x12" ++
+    "\x12\x18\x15\x18/\x1a\x1a/cB8Bcccc" ++
+    "cccccccccccccccc" ++
+    "cccccccccccccccc" ++
+    "cccccccccccccc\xff\xc0" ++
+    "\x00\x11\x08\x00\x08\x00\x08\x03\x01\x22\x00\x02\x11\x01\x03\x11" ++
+    "\x01\xff\xc4\x00\x15\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00" ++
+    "\x00\x00\x00\x00\x00\x00\x00\x05\xff\xc4\x00\x14\x10\x01\x00\x00" ++
+    "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xc4" ++
+    "\x00\x15\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" ++
+    "\x00\x00\x00\x05\x06\xff\xc4\x00\x14\x11\x01\x00\x00\x00\x00\x00" ++
+    "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xda\x00\x0c\x03" ++
+    "\x01\x00\x02\x11\x03\x11\x00?\x00\x8a\x00\xb5\xe3\xff\xd9";
+
+extern "ole32" fn CoInitializeEx(reserved: ?*anyopaque, flags: u32) callconv(.winapi) i32;
+extern "ole32" fn CoUninitialize() callconv(.winapi) void;
+
+// Exercises the real Windows Imaging Component path, so a wrong vtable slot or
+// pixel format GUID fails the suite instead of only degrading thumbnails.
+test "the imaging path decodes and downscales a real JPEG" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const initialized = CoInitializeEx(null, 0x2); // COINIT_APARTMENTTHREADED
+    defer if (initialized >= 0) CoUninitialize();
+
+    const full = try wic.decodeJpeg(allocator, red_jpeg_fixture);
+    defer allocator.free(full.pixels);
+    try std.testing.expectEqual(@as(u32, 8), full.width);
+    try std.testing.expectEqual(@as(u32, 8), full.height);
+    try std.testing.expect(!full.scaled);
+    try std.testing.expectEqual(@as(usize, 8 * 8 * 4), full.pixels.len);
+    const corner = full.pixels[0..4];
+    try std.testing.expectEqual(@as(u8, 255), corner[3]); // opaque alpha
+    try std.testing.expect(corner[2] > 200); // BGRA: red stays in byte 2
+    try std.testing.expect(corner[0] < 40);
+    try std.testing.expect(corner[1] < 40);
+
+    const half = try wic.decodeJpegScaled(allocator, red_jpeg_fixture, 4);
+    defer allocator.free(half.pixels);
+    try std.testing.expectEqual(@as(u32, 4), half.width);
+    try std.testing.expectEqual(@as(u32, 4), half.height);
+    try std.testing.expectEqual(@as(usize, 4 * 4 * 4), half.pixels.len);
+    try std.testing.expect(half.scaled);
+
+    var source = try allocator.alloc(u8, 8 * 8 * 4);
+    defer allocator.free(source);
+    var index: usize = 0;
+    while (index < 8 * 8) : (index += 1) {
+        source[index * 4] = 0;
+        source[index * 4 + 1] = 0;
+        source[index * 4 + 2] = 255;
+        source[index * 4 + 3] = 255;
+    }
+    const scaled = try wic.scaleBgra(allocator, source, 8, 8, 4, 4);
+    defer allocator.free(scaled);
+    try std.testing.expectEqual(@as(usize, 4 * 4 * 4), scaled.len);
+    try std.testing.expectEqual(@as(u8, 255), scaled[3]);
+    try std.testing.expect(scaled[2] > 200);
+}
+
+/// Appends a 2x2 grayscale document so the thumbnail entry point can be called
+/// with a real parsed document. The caller keeps the buffer alive because
+/// `Document` borrows the bytes it was parsed from.
+fn grayscaleDocument(list: *std.ArrayList(u8), resources: []const u8) !void {
+    try header(list, 1, 1, 2, 2, 8, 1);
+    try finishSections(list, 1, resources);
+    try appendInt(u16, list, 0);
+    try list.appendSlice(std.testing.allocator, &.{ 0, 64, 128, 255 });
+}
+
+test "the thumbnail entry point renders the embedded JPEG" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const initialized = CoInitializeEx(null, 0x2);
+    defer if (initialized >= 0) CoUninitialize();
+
+    // Both thumbnail blocks share the 28-byte header; format 1 means JPEG.
+    var payload = try jpegThumbnailPayload(red_jpeg_fixture);
+    defer payload.deinit(allocator);
+    var resources = std.ArrayList(u8).empty;
+    defer resources.deinit(allocator);
+    try appendResource(&resources, 0x040C, payload.items);
+
+    var psd = std.ArrayList(u8).empty;
+    defer psd.deinit(allocator);
+    try grayscaleDocument(&psd, resources.items);
+    var document = try parser.parse(allocator, psd.items);
+    defer document.deinit();
+    try std.testing.expectEqual(parser.Source.embedded_jpeg, document.source);
+
+    const bitmap = try rendering.createThumbnail(allocator, document, 256);
+    defer _ = rendering.gdi32.DeleteObject(@ptrCast(bitmap));
+    try std.testing.expect(@intFromPtr(bitmap) != 0);
+}
+
+test "a damaged embedded JPEG fails closed instead of guessing" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const initialized = CoInitializeEx(null, 0x2);
+    defer if (initialized >= 0) CoUninitialize();
+
+    var payload = try jpegThumbnailPayload("not a jpeg at all");
+    defer payload.deinit(allocator);
+    var resources = std.ArrayList(u8).empty;
+    defer resources.deinit(allocator);
+    try appendResource(&resources, 0x040C, payload.items);
+
+    var psd = std.ArrayList(u8).empty;
+    defer psd.deinit(allocator);
+    try grayscaleDocument(&psd, resources.items);
+    var document = try parser.parse(allocator, psd.items);
+    defer document.deinit();
+    try std.testing.expectEqual(parser.Source.embedded_jpeg, document.source);
+
+    // The parser stops at the embedded preview, so there is no composite data to
+    // fall back on and a damaged block has to surface as a failure.
+    try std.testing.expectError(error.DecodeFailed, rendering.createThumbnail(allocator, document, 256));
 }

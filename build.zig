@@ -29,7 +29,11 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/parser_test.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
+    for ([_][]const u8{ "ole32", "shlwapi", "windowscodecs" }) |library| {
+        test_module.linkSystemLibrary(library, .{});
+    }
     const tests = b.addTest(.{
         .root_module = test_module,
     });
