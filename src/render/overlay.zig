@@ -1,5 +1,6 @@
 const std = @import("std");
 const parser = @import("../psd/parser.zig");
+const config = @import("../config.zig");
 
 /// Facts the preview overlay reports. Kept separate from `parser.Document` so
 /// the text layout can be tested without decoding a PSD file.
@@ -27,11 +28,12 @@ pub fn zoomPercent(scale: f32) u32 {
     return @intFromFloat(percent + 0.5);
 }
 
-/// Scales a 96-DPI metric to the DPI reported by `GetDeviceCaps(LOGPIXELSX)`.
-/// Never returns zero, so margins and font heights stay drawable.
+/// Scales a metric expressed at `config.reference_dpi` to the DPI reported by
+/// `GetDeviceCaps(LOGPIXELSX)`. Never returns zero, so margins and font heights
+/// stay drawable.
 pub fn scaleMetric(value: i32, dpi: i32) i32 {
     if (dpi <= 0) return @max(1, value);
-    const scaled = @divTrunc(value * dpi, @as(i32, @intCast(96)));
+    const scaled = @divTrunc(value * dpi, @as(i32, @intCast(config.reference_dpi)));
     return @max(1, scaled);
 }
 

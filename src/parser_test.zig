@@ -215,10 +215,9 @@ fn rawThumbnailPayload(width: u32, height: u32, stride: u32, bytes_per_pixel: u1
 test "Fant scaling is planned only when WIC can help" {
     try std.testing.expect(wic.wantsFantScale(2048, 1024, 256, 128));
     try std.testing.expect(!wic.wantsFantScale(256, 128, 256, 128));
-    try std.testing.expectEqual(wic.ScalePath.wic_fant, wic.planScale(2048, 1024, 256, 128, true));
-    // A host without the scaler keeps the nearest-neighbour resampler.
-    try std.testing.expectEqual(wic.ScalePath.nearest_neighbor, wic.planScale(2048, 1024, 256, 128, false));
-    // The fallback still produces the requested thumbnail geometry.
+    try std.testing.expect(!wic.wantsFantScale(256, 128, 512, 256));
+    // The geometry the scaler is asked for, and the nearest-neighbour fallback
+    // that runs when WIC is unavailable, share the same size math.
     const fallback = thumbnail.thumbnailSize(2048, 1024, 256);
     try std.testing.expectEqual(@as(u32, 256), fallback.width);
     try std.testing.expectEqual(@as(u32, 128), fallback.height);

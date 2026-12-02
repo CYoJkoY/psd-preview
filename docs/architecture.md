@@ -21,7 +21,7 @@ single coclass through the shell extension interfaces and never runs inside
 | `src/psd/packbits.zig` | PackBits RLE row decoder with explicit overrun and truncation errors. |
 | `src/render/pixels.zig` | 32-bpp BGRA size and stride arithmetic with the decode budget checks. |
 | `src/render/thumbnail.zig` | Aspect-preserving thumbnail size math, the nearest-neighbour resize into premultiplied BGRA, and the legacy BGR to BGRA expansion. |
-| `src/render/wic.zig` | Hand-rolled WIC interfaces (`IWICImagingFactory`, `IWICBitmapDecoder`, `IWICFormatConverter`, `IWICBitmapScaler`), the embedded JPEG decode path, and the Fant scaling plan (`planScale`) used by thumbnails. |
+| `src/render/wic.zig` | Hand-rolled WIC interfaces (`IWICImagingFactory`, `IWICBitmapDecoder`, `IWICFormatConverter`, `IWICBitmapScaler`), the embedded JPEG decode path, and the `wantsFantScale` decision that keeps non-downscales on the local resampler. |
 | `src/render/overlay.zig` | Preview info overlay text: size, color mode, bit depth and zoom percentage, plus the DPI metric scaling. Pure functions, unit tested without a window. |
 | `src/render/rendering.zig` | GDI preview window: class registration, the checkerboard back buffer, `AlphaBlend` draw, DPI-scaled overlay, wheel zoom, drag pan, double-click fit toggle, and `HBITMAP` creation for thumbnails. |
 | `src/parser_test.zig` | Test root. Builds synthetic PSD/PSB byte streams and asserts parser and renderer behaviour, plus one small embedded JPEG literal so the WIC decode and Fant scaling path runs against real encoded data. |

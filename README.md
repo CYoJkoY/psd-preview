@@ -101,7 +101,7 @@ Decoding takes two paths, preferring the fast one:
 | Embedded thumbnail | `0x040C` JPEG first, legacy `0x0409` uncompressed BGR (24/32-bit, padded stride) as fallback |
 | Preview interaction | Checkerboard transparency background, wheel zoom anchored at the cursor (0.1x-16x), drag to pan, double-click to toggle fit/1:1 |
 | Preview overlay | DPI-scaled info box in the top-left corner with pixel size, color mode, bit depth and current zoom |
-| Thumbnail resampling | WIC `IWICBitmapScaler` with Fant interpolation on downscales, nearest-neighbour fallback (`wic.planScale`) |
+| Thumbnail resampling | WIC `IWICBitmapScaler` with Fant interpolation on downscales (`wic.wantsFantScale`), nearest-neighbour fallback |
 
 Safety limits: maximum `100000` px per side, a `256 MB` decode/working budget,
 and thumbnail requests clamped to `1024` px. Documents that exceed a limit or
@@ -161,9 +161,10 @@ GDI pipeline. The differences are:
   and 200% display scaling, but the process-wide DPI awareness context of
   `dllhost.exe` is deliberately left untouched.
 - Thumbnail scaling asks the WIC `IWICBitmapScaler` for Fant interpolation on
-  real downscales (`wic.planScale`), for embedded JPEGs as well as for in-memory
-  composites and legacy thumbnails. When the host cannot create the scaler the
-  code falls back to the nearest-neighbour resampler in `render/thumbnail.zig`.
+  real downscales (`wic.wantsFantScale`), for embedded JPEGs as well as for
+  in-memory composites and legacy thumbnails. The scaler is tried first and its
+  failure is what selects the nearest-neighbour resampler in
+  `render/thumbnail.zig`, so no separate availability probe is needed.
 
 ## Troubleshooting
 

@@ -155,16 +155,6 @@ pub fn wantsFantScale(source_width: u32, source_height: u32, target_width: u32, 
     return target_width < source_width and target_height < source_height;
 }
 
-pub const ScalePath = enum { wic_fant, nearest_neighbor };
-
-/// Chooses between the WIC scaler and the local resampler. `fant_available` is
-/// false when the host cannot create the scaler, which is what the fallback
-/// tests exercise.
-pub fn planScale(source_width: u32, source_height: u32, target_width: u32, target_height: u32, fant_available: bool) ScalePath {
-    if (!fant_available) return .nearest_neighbor;
-    return if (wantsFantScale(source_width, source_height, target_width, target_height)) .wic_fant else .nearest_neighbor;
-}
-
 fn initializeFactory(factory: *?*IWICImagingFactory) error{DecodeFailed}!void {
     var created: ?*IWICImagingFactory = null;
     if (CoCreateInstance(&imaging_factory_clsid, null, 0x1, &imaging_factory_iid, @ptrCast(&created)) != abi.S_OK) {
@@ -324,9 +314,4 @@ test "Fant scaling is only planned for real downscales" {
     try std.testing.expect(!wantsFantScale(256, 256, 512, 512));
     try std.testing.expect(!wantsFantScale(1024, 1024, 0, 256));
     try std.testing.expect(!wantsFantScale(1024, 512, 256, 512));
-
-    try std.testing.expectEqual(ScalePath.wic_fant, planScale(1024, 1024, 256, 256, true));
-    try std.testing.expectEqual(ScalePath.nearest_neighbor, planScale(1024, 1024, 256, 256, false));
-    try std.testing.expectEqual(ScalePath.nearest_neighbor, planScale(256, 256, 256, 256, true));
-    try std.testing.expectEqual(ScalePath.nearest_neighbor, planScale(64, 64, 128, 128, true));
 }
