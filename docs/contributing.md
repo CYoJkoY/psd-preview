@@ -77,14 +77,15 @@ The history follows Conventional Commits with a scope, for example:
 feat(parser): decode ZIP-predicted image data
 fix(com): compare GUID values, not pointers
 docs(readme): add project icon
-chore(release): bump version to 0.1.4
+chore(release): bump version to 0.2.0
 ```
 
 ## Release workflow
 
 1. Change `.version` in `build.zig.zon` and merge that to `master`.
 2. Create and push a tag with the same version, for example
-   `git tag v0.1.4` followed by `git push origin v0.1.4`.
+   `git tag -a v0.2.0 -m "psd-preview v0.2.0"` followed by
+   `git push origin v0.2.0`.
 3. `.github/workflows/release.yml` verifies the tag against `build.zig.zon`,
    runs the tests, builds with `ReleaseSafe`, and attaches
    `psd-preview-v<version>-x86_64-windows.zip` to the GitHub Release.
