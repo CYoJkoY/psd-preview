@@ -1,116 +1,181 @@
 <p align="center">
   <picture>
     <source srcset="assets/icon.svg" type="image/svg+xml">
-    <img src="assets/icon-256.png" width="128" height="128" alt="psd-preview 图标：叠层 PSD 画布与透明棋盘格缩略图">
+    <img src="assets/icon-256.png" width="128" height="128" alt="psd-preview icon: stacked PSD canvases with a transparency checkerboard thumbnail">
   </picture>
 </p>
 
 # psd-preview
 
-Windows 资源管理器 PSD/PSB 缩略图与预览窗格扩展，使用 Zig 0.17.1 编写。
-产物为单个进程内 COM DLL（`psd_preview.dll`），无外部运行时依赖：缩略图由
-`dllhost.exe` 隔离加载，预览窗格由 `prevhost.exe` 隔离加载，DLL 不会注入
-`explorer.exe`。
+A Windows Explorer thumbnail and preview pane extension for PSD/PSB files,
+written in Zig 0.17.1. The product is a single in-process COM DLL
+(`psd_preview.dll`) with no external runtime dependency: thumbnails are loaded
+in isolation by `dllhost.exe` and the preview pane by `prevhost.exe`, so the
+DLL is never injected into `explorer.exe`.
 
-## 构建与测试
+Documentation:
 
-前置条件：Zig `0.17.1`（`build.zig.zon` 已锁定 `minimum_zig_version`）。
+- [docs/architecture.md](docs/architecture.md): module map and data flow.
+- [docs/contributing.md](docs/contributing.md): build, test, format and
+  release workflow for contributors.
+
+## Build and test
+
+Prerequisite: Zig `0.17.1` (`build.zig.zon` pins `minimum_zig_version`).
 
 ```powershell
-zig build                 # 输出 zig-out\bin\psd_preview.dll
-zig build test            # 运行解析器与渲染单元测试
-zig fmt build.zig src     # 格式化（提交前执行）
+zig build                 # writes zig-out\bin\psd_preview.dll
+zig build test            # runs the parser and renderer unit tests
+zig fmt build.zig src     # format before committing
 ```
 
-目标固定为 `x86_64-windows-gnu`。仓库无第三方依赖。
+The target is fixed to `x86_64-windows-gnu`. The repository has no
+third-party dependencies.
 
-## CI 与发布
+## CI and release
 
-- `.github/workflows/ci.yml`：push 到 `master` 或 Pull Request 时，在
-  `windows-latest` 上用 Zig 0.17.1 执行 `zig fmt --check`、`zig build`
-  与 `zig build test`。
-- `.github/workflows/release.yml`：推送 `v*` 形式的 tag 时触发。工作流
-  先校验 tag 版本（去掉 `v` 前缀）与 `build.zig.zon` 中 `.version` 完全
-  一致，不一致直接失败、不构建不发布；一致才执行测试、ReleaseSafe 构建，
-  并把 `psd_preview.dll` 打包为 `psd-preview-v<版本>-x86_64-windows.zip`
-  发布到对应 GitHub Release。
-- 发版流程：先修改 `build.zig.zon` 的 `.version` 并合入 `master`，再打
-  同版本 tag，例如版本 `0.1.0` 对应 `git tag v0.1.0` 后推送 tag。
+- `.github/workflows/ci.yml`: on pushes to `master` and on pull requests, runs
+  `zig fmt --check`, `zig build` and `zig build test` on `windows-latest`
+  with Zig 0.17.1.
+- `.github/workflows/release.yml`: triggered by pushing a tag of the form
+  `v*`. The workflow first checks that the tag version (with the `v` prefix
+  removed) matches `.version` in `build.zig.zon` exactly; on a mismatch it
+  fails immediately without building or publishing. Only when they match does
+  it run the tests, build with ReleaseSafe, and package
+  `psd_preview.dll` as `psd-preview-v<version>-x86_64-windows.zip` for the
+  matching GitHub Release.
+- Release procedure: change `.version` in `build.zig.zon`, merge it into
+  `master`, then create and push a tag with the same version. Version
+  `0.1.0` corresponds to `git tag v0.1.0`.
 
-## 注册与卸载
+## Registration and unregistration
 
-推荐注册（自动模式，优先机器级注册）：
+Recommended registration (automatic mode, machine-wide first):
 
 ```powershell
 regsvr32 /s /n /i:auto zig-out\bin\psd_preview.dll
 regsvr32 /u /s /n /i:auto zig-out\bin\psd_preview.dll
 ```
 
-- `DllInstall` 解析 `/i:` 后的参数：`user` 写 `HKCU\Software\Classes`，
-  `machine` 写 `HKLM\Software\Classes`，`auto` 优先尝试 `HKLM`，失败
-  时回退 `HKCU`；无参数时默认为 `user`。
-- 注意：Explorer 的缩略图缓存提取宿主看不到仅注册在 HKCU 的处理程序，
-  因此 Explorer 中显示缩略图需要机器级注册（提权安装）。仅注册在 HKCU
-  时直接调用仍能工作，但 Explorer 缩略图和详情窗格预览不会出现。
-- 直接调用 `DllRegisterServer` / `DllUnregisterServer`（不带 `/i:`）走
-  `auto` 模式。
-- 注册内容：CLSID `{7B9E4A10-3C82-4F51-9D2A-8E1C6B04F291}` 的
-  `InprocServer32`（`ThreadingModel=Apartment`）、`AppID`
-  `{6D2B5079-2F0B-48DD-AB7F-97CEC514D30B}`（指向 Windows 自带的共享
-  Prevhost 代理；本扩展从不创建或删除 `HKCR\AppID` 本身，卸载不会影响
-  其他预览器）、`.psd` / `.psb` 及 `SystemFileAssociations` 下的
-  `ShellEx`（缩略图 IID `{E357FCCD-A995-4576-B01F-234630154E96}`、
-  预览 IID `{8895B1C6-B41F-4C1C-A562-0D564250836F}`），以及
-  `PreviewHandlers` 条目。注册/卸载后通过 `SHChangeNotify` 通知 Shell 刷新。
-- 初始化只实现 `IInitializeWithStream`，不实现 `IInitializeWithFile`，
-  这是保持宿主隔离的关键。
+- `DllInstall` parses the `/i:` argument: `user` writes
+  `HKCU\Software\Classes`, `machine` writes `HKLM\Software\Classes`, and
+  `auto` tries `HKLM` first and falls back to `HKCU`. With no argument the
+  default is `user`.
+- Note: the Explorer thumbnail cache extract host cannot see handlers that are
+  registered only under HKCU, so thumbnails in Explorer require machine-wide
+  registration (an elevated install). Direct calls still work with an HKCU
+  registration, but Explorer thumbnails and the details pane preview will not
+  appear.
+- Calling `DllRegisterServer` / `DllUnregisterServer` directly (without
+  `/i:`) uses `auto` mode.
+- What gets registered: `InprocServer32` (`ThreadingModel=Apartment`) for
+  CLSID `{7B9E4A10-3C82-4F51-9D2A-8E1C6B04F291}`, an `AppID`
+  `{6D2B5079-2F0B-48DD-AB7F-97CEC514D30B}` that points at the shared
+  Prevhost surrogate shipped with Windows (this extension never creates or
+  deletes `HKCR\AppID` itself, so uninstalling it does not disturb other
+  preview handlers), `ShellEx` entries for `.psd` / `.psb` and under
+  `SystemFileAssociations` (thumbnail IID `{E357FCCD-A995-4576-B01F-234630154E96}`,
+  preview IID `{8895B1C6-B41F-4C1C-A562-0D564250836F}`), and the
+  `PreviewHandlers` entry. Registration and unregistration both notify the
+  shell through `SHChangeNotify`.
+- Initialization implements only `IInitializeWithStream`, not
+  `IInitializeWithFile`. This is what keeps the host isolation intact.
 
-## 支持范围
+## Supported formats
 
-解码走两条路径，优先快路径：
+Decoding takes two paths, preferring the fast one:
 
-1. 内嵌预览：扫描 Image Resources 中的 `8BIM 0x040C` 块，`format == 1`
-   时取出 JPEG 切片，交系统 WIC 解码。
-2. 合并图回退：解析文件尾 Image Data 并转换为预乘 BGRA。
+1. Embedded preview: scans Image Resources for the `8BIM 0x040C` block and,
+   when `format == 1`, extracts the JPEG slice and hands it to the system WIC
+   decoder. When no JPEG block is present it falls back to the legacy `0x0409`
+   block, whose uncompressed BGR rows are expanded to premultiplied BGRA.
+2. Composite fallback: parses the Image Data section at the end of the file and
+   converts it to premultiplied BGRA.
 
-| 维度 | 支持 |
+| Dimension | Support |
 | :--- | :--- |
-| 格式 | PSD（版本 1）、PSB（版本 2） |
-| 位深 | 1 / 8 / 16 / 32-bit（32-bit 按线性值处理，不套 sRGB gamma） |
-| 色彩模式 | 0 Bitmap、1 灰度、2 索引色（768 字节调色板）、3 RGB、4 CMYK（反向存储已处理） |
-| 压缩 | 0 Raw、1 PackBits RLE（含 PSB 4 字节行长表） |
-| 预览交互 | 棋盘格透明底、滚轮锚点缩放（0.1x–16x）、拖拽平移、双击切换自适应/1:1 |
+| Format | PSD (version 1), PSB (version 2) |
+| Bit depth | 1 / 8 / 16 / 32-bit (32-bit is treated as linear values without sRGB gamma) |
+| Color mode | 0 Bitmap, 1 Grayscale, 2 Indexed (768-byte palette), 3 RGB, 4 CMYK (inverted ink channels handled), 7 Multichannel (first channel as gray), 8 Duotone (gray ramp), 9 Lab (D50 to sRGB, 8/16-bit) |
+| Compression | 0 Raw, 1 PackBits RLE (including the PSB 4-byte row length table), 2 ZIP, 3 ZIP with prediction (1/8/16/32-bit rows) |
+| Embedded thumbnail | `0x040C` JPEG first, legacy `0x0409` uncompressed BGR (24/32-bit, padded stride) as fallback |
+| Preview interaction | Checkerboard transparency background, wheel zoom anchored at the cursor (0.1x-16x), drag to pan, double-click to toggle fit/1:1 |
+| Preview overlay | DPI-scaled info box in the top-left corner with pixel size, color mode, bit depth and current zoom |
+| Thumbnail resampling | WIC `IWICBitmapScaler` with Fant interpolation on downscales, nearest-neighbour fallback (`wic.planScale`) |
 
-安全上限：单边最大 `100000` px、解码/工作预算 `256 MB`、缩略图请求
-钳制为 `1024` px；超限或畸形文件返回 `E_FAIL`，由 Shell 回退默认图标。
+Safety limits: maximum `100000` px per side, a `256 MB` decode/working budget,
+and thumbnail requests clamped to `1024` px. Documents that exceed a limit or
+are malformed return `E_FAIL`, so the shell falls back to the default icon.
 
-## 不支持（明确边界）
+## Preview pane
 
-- 压缩 `2` ZIP 与 `3` ZIP Prediction：返回 `UnsupportedCompression`。
-- 色彩模式 `7` 多通道、`8` 双色调、`9` Lab：返回 `UnsupportedColorMode`。
-- 旧版 `0x0409` 未压缩缩略图块：不解析，仅 `0x040C` JPEG 生效。
-- 真正的流式解析：`IStream` 内容会被整文件读入内存后再解析，大文件受
-  上述 `256 MB` 预算约束；方案文档中的 Seek 跳过图层树尚未实现。
+The preview handler creates a child window inside the rectangle the host
+provides and paints it with GDI: a checkerboard shows transparency, and the
+composite is scaled with `HALFTONE` stretching.
 
-## 与方案文档的差异
+| Input | Behaviour |
+| :--- | :--- |
+| Wheel | Zoom anchored at the cursor, clamped to 0.1x-16x |
+| Drag with the left button | Pan the image |
+| Double-click | Toggle between fit-to-window and 1:1 |
 
-参考文档 `zig_windows_psd_psb.md` 建议 Direct2D 预览 + WIC Fant 缩放，
-当前实现有意保持更小的 GDI 管线，差异如下，后续如需再升级：
+An info overlay in the top-left corner reports the pixel dimensions, color
+mode, bit depth and the current zoom percentage. Its font height and margins
+are scaled by the DPI reported for the paint surface (`LOGPIXELSX`), so the
+text stays readable at 150% and 200% display scaling without touching the
+process-wide DPI awareness of `dllhost.exe`.
 
-- 预览窗格使用 GDI `AlphaBlend` + `HALFTONE` 拉伸模式绘制，无 GPU
-  加速、无 DPI 感知声明、无 HUD 信息角标。
-- 缩略图缩放使用最近邻采样（`render/thumbnail.zig`），WIC 仅用于内嵌
-  JPEG 解码，未使用 `IWICBitmapScaler` 的 Fant 插值，边缘质量弱于文档方案。
-- 无独立 `preview_harness.exe` 调试宿主，调试依赖真实 Shell 宿主。
+The overlay text itself is produced by `render/overlay.zig` and is unit tested
+independently of any window.
 
-## 故障排查
+## Not supported (explicit boundaries)
 
-- 预览不出现：确认已用当前 DLL 路径注册；换路径后需重新注册。删除
-  缩略图缓存或重启资源管理器可排除旧缓存影响。
-- 重新编译时 DLL 被占用：文件被 `dllhost.exe` / `prevhost.exe` 锁定
-  属正常现象，关闭预览窗格并等待宿主退出后再编译，不要结束
-  `explorer.exe`。
-- 某些文件回退默认图标：多为 ZIP 压缩、Lab/双色调模式或超出预算的
-  超大文件，属上面的明确不支持范围。
-- 卸载残留：用同一 DLL 执行 `/u` 卸载；它只删除自身 CLSID、ShellEx
-  与 PreviewHandlers 条目，不动共享 AppID。
+- Duotone ink curves and multichannel spot inks: a duotone document renders
+  the gray ramp of its single composite channel, and a multichannel document
+  renders its first channel as gray. The curves in resource `0x0408` and the
+  extra spot channels are not composited.
+- Lab at 32-bit depth: returns `UnsupportedColorMode`, because the float
+  normalization of the Lab axes is not documented and guessing would render
+  wrong colors. 8-bit and 16-bit Lab decode normally.
+- The legacy `0x0409` block is only honoured in its raw BGR form; the JPEG
+  variant of that block is ignored because `0x040C` already carries it.
+- ZIP composite data is expected as one zlib stream for the whole image, which
+  is what Photoshop writes and what `psd-tools` reads. Files that split the
+  composite into one stream per channel (some ImageMagick output) are rejected
+  as `CorruptZip` rather than guessed at.
+- True streaming parsing: the whole `IStream` is read into memory before
+  parsing, and large files are bounded by the `256 MB` budget above. Seeking
+  past the layer tree as described in the design document is not implemented.
+- No standalone `preview_harness.exe` debug host; debugging relies on the real
+  shell hosts.
+
+## Differences from the design document
+
+The reference document `zig_windows_psd_psb.md` suggests a Direct2D preview
+with WIC Fant scaling. The current implementation intentionally keeps a smaller
+GDI pipeline. The differences are:
+
+- The preview pane draws with GDI `AlphaBlend` plus `HALFTONE` stretching: no
+  GPU acceleration. Metrics such as the overlay font height and margins are
+  scaled from the paint DC's `LOGPIXELSX`, so the HUD stays readable at 150%
+  and 200% display scaling, but the process-wide DPI awareness context of
+  `dllhost.exe` is deliberately left untouched.
+- Thumbnail scaling asks the WIC `IWICBitmapScaler` for Fant interpolation on
+  real downscales (`wic.planScale`), for embedded JPEGs as well as for in-memory
+  composites and legacy thumbnails. When the host cannot create the scaler the
+  code falls back to the nearest-neighbour resampler in `render/thumbnail.zig`.
+
+## Troubleshooting
+
+- No preview appears: confirm that the DLL was registered from its current
+  path; re-register after moving it. Deleting the thumbnail cache or
+  restarting Explorer rules out stale cache entries.
+- The DLL is busy when rebuilding: it is normal for `dllhost.exe` /
+  `prevhost.exe` to hold the file. Close the preview pane and wait for the
+  hosts to exit before rebuilding; do not kill `explorer.exe`.
+- Some files fall back to the default icon: 32-bit Lab, color modes outside
+  the supported list, files over the `256 MB` budget, or malformed compression
+  streams.
+- Leftover registry entries: unregister with the same DLL using `/u`. It
+  removes only its own CLSID, ShellEx and PreviewHandlers entries and never
+  touches the shared AppID.
