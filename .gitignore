@@ -2,3 +2,4 @@
 zig-out/
 *.pdb
 desktop.ini
+.pi/
