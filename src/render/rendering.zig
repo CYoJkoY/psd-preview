@@ -5,6 +5,7 @@ const abi = @import("../com/abi.zig");
 const wic = @import("wic.zig");
 const pixel_math = @import("pixels.zig");
 const thumbnail_math = @import("thumbnail.zig");
+const overlay = @import("overlay.zig");
 const Handler = @import("../com/handler.zig").Handler;
 
 const HRESULT = abi.HRESULT;
@@ -69,6 +70,8 @@ const GWLP_USERDATA = -21;
 const WM_NCCREATE = 0x0081;
 const WM_PAINT = 0x000F;
 const WM_SIZE = 0x0005;
+const WM_DPICHANGED = 0x02E0;
+const WM_DPICHANGED_AFTERPARENT = 0x02E3;
 const WM_MOUSEWHEEL = 0x020A;
 const WM_LBUTTONDOWN = 0x0201;
 const WM_LBUTTONUP = 0x0202;
@@ -94,9 +97,68 @@ pub const ViewState = struct {
 
 const window_class_name = [_]u16{ 'P', 'S', 'D', 'P', 'r', 'e', 'v', 'i', 'e', 'w', 0 };
 const cell_size = 16;
+const logpixels_x = 88; // LOGPIXELSX
+const dt_calc_rect = 0x0400;
+const dt_noprefix = 0x0800;
+const overlay_margin = 8;
+const overlay_font_face = [_]u16{ 'S', 'e', 'g', 'o', 'e', ' ', 'U', 'I', 0 };
+
+/// One row per overlay field; the text is produced by `render/overlay.zig` so it
+/// can be unit tested without a window.
+fn drawOverlay(destination: HDC, handler: *Handler, viewport: Viewport) void {
+    const document = handler.document orelse return;
+    var ascii: [192]u8 = undefined;
+    const text = overlay.format(&ascii, overlay.infoFrom(document), overlay.zoomPercent(viewport.scale)) catch return;
+    var wide: [192]u16 = undefined;
+    const wide_length = std.unicode.utf8ToUtf16Le(&wide, text) catch return;
+
+    const dpi = gdi32.GetDeviceCaps(destination, logpixels_x);
+    if (dpi <= 0) return;
+    const margin = overlay.scaleMetric(overlay_margin, dpi);
+    const font = gdi32.CreateFontW(
+        overlay.scaleMetric(config.overlay_font_height, dpi),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        &overlay_font_face,
+    ) orelse return;
+    defer _ = gdi32.DeleteObject(@ptrCast(font));
+    const previous_font = gdi32.SelectObject(destination, @ptrCast(font));
+    defer _ = gdi32.SelectObject(destination, previous_font);
+
+    var box = RECT{ .left = margin, .top = margin, .right = margin, .bottom = margin };
+    _ = user32.DrawTextW(destination, &wide, @intCast(wide_length), &box, dt_calc_rect | dt_noprefix);
+    const padding = @max(1, @divTrunc(margin, 2));
+    box.left = @max(0, box.left - padding);
+    box.top = @max(0, box.top - padding);
+    box.right += padding;
+    box.bottom += padding;
+    const brush = gdi32.CreateSolidBrush(config.overlay_background) orelse return;
+    defer _ = gdi32.DeleteObject(@ptrCast(brush));
+    _ = user32.FillRect(destination, &box, brush);
+
+    box.left += padding;
+    box.top += padding;
+    box.right -= padding;
+    box.bottom -= padding;
+    _ = gdi32.SetBkMode(destination, 1);
+    _ = gdi32.SetTextColor(destination, 0x00FFFFFF);
+    _ = user32.DrawTextW(destination, &wide, @intCast(wide_length), &box, dt_noprefix);
+}
 
 pub const user32 = struct {
     pub extern "user32" fn RegisterClassW(class: *const WNDCLASS) callconv(.winapi) u16;
+    pub extern "user32" fn DrawTextW(dc: HDC, text: [*]const u16, length: i32, rect: *RECT, flags: u32) callconv(.winapi) i32;
+    pub extern "user32" fn FillRect(dc: HDC, rect: *const RECT, brush: HBRUSH) callconv(.winapi) i32;
     pub extern "user32" fn CreateWindowExW(style: u32, class: [*]const u16, title: [*]const u16, style2: u32, x: i32, y: i32, width: i32, height: i32, parent: ?HWND, menu: ?*anyopaque, instance: ?HINSTANCE, param: ?*anyopaque) callconv(.winapi) ?HWND;
     pub extern "user32" fn DestroyWindow(window: HWND) callconv(.winapi) i32;
     pub extern "user32" fn SetWindowPos(window: HWND, insert_after: ?HWND, x: i32, y: i32, width: i32, height: i32, flags: u32) callconv(.winapi) i32;
@@ -129,6 +191,10 @@ pub const gdi32 = struct {
     pub extern "gdi32" fn BitBlt(destination: HDC, x: i32, y: i32, width: i32, height: i32, source: HDC, source_x: i32, source_y: i32, rop: u32) callconv(.winapi) i32;
     pub extern "gdi32" fn CreateSolidBrush(color: COLORREF) callconv(.winapi) ?HBRUSH;
     pub extern "gdi32" fn SetStretchBltMode(hdc: HDC, mode: i32) callconv(.winapi) i32;
+    pub extern "gdi32" fn GetDeviceCaps(hdc: HDC, index: i32) callconv(.winapi) i32;
+    pub extern "gdi32" fn CreateFontW(height: i32, width: i32, escapement: i32, orientation: i32, weight: i32, italic: u32, underline: u32, strike_out: u32, char_set: u32, out_precision: u32, clip_precision: u32, quality: u32, pitch_and_family: u32, face: [*]const u16) callconv(.winapi) ?HGDIOBJ;
+    pub extern "gdi32" fn SetBkMode(hdc: HDC, mode: i32) callconv(.winapi) i32;
+    pub extern "gdi32" fn SetTextColor(hdc: HDC, color: COLORREF) callconv(.winapi) COLORREF;
     pub extern "gdi32" fn AlphaBlend(destination: HDC, x: i32, y: i32, width: i32, height: i32, source: HDC, source_x: i32, source_y: i32, source_width: i32, source_height: i32, blend: BLENDFUNCTION) callconv(.winapi) i32;
 };
 
@@ -179,6 +245,11 @@ fn windowProc(window: HWND, message: u32, wparam: usize, lparam: isize) callconv
     switch (message) {
         WM_PAINT => handlePaint(handler, window),
         WM_SIZE => _ = user32.InvalidateRect(window, null, 0),
+        // A child window never receives WM_DPICHANGED itself; the shell tells it
+        // about a new monitor DPI through WM_DPICHANGED_AFTERPARENT. Both are
+        // handled the same way: repaint so the overlay re-measures its font and
+        // margins from the new `LOGPIXELSX` value.
+        WM_DPICHANGED, WM_DPICHANGED_AFTERPARENT => _ = user32.InvalidateRect(window, null, 1),
         WM_MOUSEWHEEL => {
             const wheel_delta: i16 = @bitCast(@as(u16, @truncate(wparam >> 16)));
             var point = POINT{ .x = @truncate(lparam), .y = @truncate(lparam >> 16) };
@@ -276,8 +347,10 @@ pub fn handlePaint(handler: *Handler, window: HWND) void {
     defer _ = gdi32.SelectObject(screen_dc, old_bitmap);
     drawCheckerboard(screen_bits[0..screen_bytes], width, height);
 
+    var active_viewport: ?Viewport = null;
     if (prepareSource(handler)) |source| {
         if (prepareView(handler, width, height, source.width, source.height)) |viewport| {
+            active_viewport = viewport;
             if (createSourceBitmap(destination, source.width, source.height, source.bytes)) |source_bitmap| {
                 defer _ = gdi32.DeleteObject(@ptrCast(source_bitmap));
                 const source_dc = gdi32.CreateCompatibleDC(destination) orelse return;
@@ -302,6 +375,7 @@ pub fn handlePaint(handler: *Handler, window: HWND) void {
         }
     }
     _ = gdi32.BitBlt(destination, 0, 0, width, height, screen_dc, 0, 0, 0x00CC0020);
+    if (active_viewport) |viewport| drawOverlay(destination, handler, viewport);
 }
 
 fn prepareView(handler: *Handler, client_width: i32, client_height: i32, source_width_u32: u32, source_height_u32: u32) ?Viewport {
@@ -337,12 +411,12 @@ fn prepareSource(handler: *Handler) ?SourcePixels {
     const document = handler.document orelse return null;
     if (document.pixels) |pixels| return .{ .width = document.width, .height = document.height, .bytes = pixels };
     if (handler.pixels) |pixels| return .{ .width = handler.pixels_width, .height = handler.pixels_height, .bytes = pixels };
-    const jpeg = document.jpeg orelse return null;
-    const decoded = wic.decodeJpeg(handler.allocator, jpeg) catch return null;
-    handler.pixels = decoded.pixels;
+    const decoded = loadSource(handler.allocator, document) catch return null;
+    if (!decoded.owned) return .{ .width = decoded.width, .height = decoded.height, .bytes = decoded.bytes };
+    handler.pixels = @constCast(decoded.bytes);
     handler.pixels_width = decoded.width;
     handler.pixels_height = decoded.height;
-    return .{ .width = decoded.width, .height = decoded.height, .bytes = decoded.pixels };
+    return .{ .width = decoded.width, .height = decoded.height, .bytes = decoded.bytes };
 }
 
 fn effectiveSourceSize(handler: *Handler) ?struct { width: u32, height: u32 } {
@@ -443,31 +517,82 @@ fn drawCheckerboard(bits: []u8, width: i32, height: i32) void {
     }
 }
 
+/// BGRA bytes for whichever source the document carries. `owned` says whether
+/// the caller frees `bytes`; composite pixels belong to the document.
+const LoadedSource = struct {
+    width: u32,
+    height: u32,
+    bytes: []const u8,
+    owned: bool,
+};
+
+fn loadSource(allocator: std.mem.Allocator, document: parser.Document) error{ OutOfMemory, DecodeFailed, InvalidImage }!LoadedSource {
+    if (document.pixels) |pixels| {
+        return .{ .width = document.width, .height = document.height, .bytes = pixels, .owned = false };
+    }
+    if (document.jpeg) |jpeg| {
+        const decoded = try wic.decodeJpeg(allocator, jpeg);
+        return .{ .width = decoded.width, .height = decoded.height, .bytes = decoded.pixels, .owned = true };
+    }
+    if (document.raw_thumbnail) |raw| {
+        const converted = thumbnail_math.bgrToBgra(allocator, raw.data, raw.width, raw.height, raw.stride, raw.bytes_per_pixel) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidImage, error.DecodeBudgetExceeded => return error.InvalidImage,
+        };
+        return .{ .width = raw.width, .height = raw.height, .bytes = converted, .owned = true };
+    }
+    return error.DecodeFailed;
+}
+
+fn releaseSource(allocator: std.mem.Allocator, source: LoadedSource) void {
+    if (source.owned) allocator.free(source.bytes);
+}
+
 pub fn createThumbnail(
     allocator: std.mem.Allocator,
     document: parser.Document,
     requested_size: u32,
 ) error{ OutOfMemory, DecodeFailed, InvalidImage }!HBITMAP {
-    const size = thumbnailSize(document.width, document.height, requested_size);
-    var output_width = size.width;
-    var output_height = size.height;
-    var pixels: []u8 = undefined;
     if (document.jpeg) |jpeg| {
-        const decoded = try wic.decodeJpeg(allocator, jpeg);
-        defer allocator.free(decoded.pixels);
-        const jpeg_size = thumbnailSize(decoded.width, decoded.height, requested_size);
-        output_width = jpeg_size.width;
-        output_height = jpeg_size.height;
-        pixels = try resizedBgra(allocator, decoded.pixels, decoded.width, decoded.height, jpeg_size);
-    } else if (document.pixels) |source| {
-        pixels = try resizedBgra(allocator, source, document.width, document.height, size);
-    } else return error.DecodeFailed;
+        // The parser stops at the embedded preview, so a damaged block leaves no
+        // composite data to fall back on and the failure stands.
+        return thumbnailFromJpeg(allocator, jpeg, requested_size);
+    }
+
+    const source = try loadSource(allocator, document);
+    defer releaseSource(allocator, source);
+    const size = thumbnailSize(source.width, source.height, requested_size);
+    // Composites and legacy thumbnails live in memory already, so hand them to
+    // the same scaler through a WIC memory bitmap and keep the local resampler
+    // as the fallback when that fails.
+    if (wic.scaleBgra(allocator, source.bytes, source.width, source.height, size.width, size.height)) |scaled| {
+        defer allocator.free(scaled);
+        return createThumbnailHandle(scaled, size.width, size.height) orelse error.DecodeFailed;
+    } else |_| {}
+    const pixels = try resizedBgra(allocator, source.bytes, source.width, source.height, size);
     defer allocator.free(pixels);
-    return createThumbnailHandle(pixels, output_width, output_height) orelse error.DecodeFailed;
+    return createThumbnailHandle(pixels, size.width, size.height) orelse error.DecodeFailed;
 }
 
 pub const ThumbnailSize = thumbnail_math.Size;
 
+fn thumbnailFromJpeg(
+    allocator: std.mem.Allocator,
+    jpeg: []const u8,
+    requested_size: u32,
+) error{ OutOfMemory, DecodeFailed, InvalidImage }!HBITMAP {
+    // WIC decodes and Fant-downscales in one pass, which avoids materializing
+    // the full-resolution frame for a 256 px thumbnail.
+    const decoded = try wic.decodeJpegScaled(allocator, jpeg, requested_size);
+    defer allocator.free(decoded.pixels);
+    if (decoded.scaled) {
+        return createThumbnailHandle(decoded.pixels, decoded.width, decoded.height) orelse error.DecodeFailed;
+    }
+    const size = thumbnailSize(decoded.width, decoded.height, requested_size);
+    const pixels = try resizedBgra(allocator, decoded.pixels, decoded.width, decoded.height, size);
+    defer allocator.free(pixels);
+    return createThumbnailHandle(pixels, size.width, size.height) orelse error.DecodeFailed;
+}
 pub fn thumbnailSize(width: u32, height: u32, requested_size: u32) ThumbnailSize {
     return thumbnail_math.thumbnailSize(width, height, requested_size);
 }

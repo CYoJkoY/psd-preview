@@ -33,3 +33,11 @@ pub const max_thumbnail_dimension: u32 = 1024;
 pub const max_working_bytes: usize = 256 * 1024 * 1024;
 pub const min_zoom: f32 = 0.1;
 pub const max_zoom: f32 = 16.0;
+/// Reference DPI for a 96 DPI display; the preview window scales its overlay by
+/// `LOGPIXELSX / reference_dpi`, read from the paint DC so the host's own DPI
+/// awareness setting stays untouched.
+pub const reference_dpi: u32 = 96;
+/// Font height in logical pixels for the info overlay drawn on the preview.
+pub const overlay_font_height: i32 = 14;
+/// Background colour of the preview info overlay (GDI `COLORREF`, 0x00BBGGRR).
+pub const overlay_background: u32 = 0x00202020;
