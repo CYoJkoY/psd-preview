@@ -13,7 +13,7 @@
 zig fmt build.zig src          # format sources before committing
 zig fmt --check build.zig src  # the gate CI runs
 zig build                      # Debug build: zig-out\bin\psd_preview.dll
-zig build test                 # parser and renderer unit tests
+zig build test                 # parser, renderer and native preview window tests
 zig build -Doptimize=ReleaseSafe
 ```
 
@@ -33,6 +33,13 @@ and assert on the parsed `Document`:
 - CMYK, grayscale with alpha and 32-bit linear alpha follow PSD conventions;
 - every unsupported or malformed input returns its typed error instead of
   panicking or reading out of bounds.
+
+The preview window regression test initializes the COM handler with an in-memory
+PSD and uses hidden native host windows. It checks the child style, actual parent,
+root ancestor, absence of a top-level owner, host-relative bounds, resizing,
+reparenting and cleanup through the `IPreviewHandler` entry points. Host windows
+and handler calls use different DPI contexts to check both pane geometry and
+restoration of the calling thread's context.
 
 Add a new test next to the existing ones when you add behaviour. Prefer a
 synthetic fixture built in memory over committing binary files; when a real
@@ -67,7 +74,8 @@ same as the order the header declares the methods in.
 - No third-party dependencies. Only the Zig standard library and documented
   system libraries linked in `build.zig` (`ole32`, `advapi32`, `user32`,
   `gdi32`, `msimg32`, `shell32`, `shlwapi`, `windowscodecs`). The test module
-  links the smaller subset it needs (`ole32`, `shlwapi`, `windowscodecs`).
+  links the smaller subset it needs (`ole32`, `shlwapi`, `windowscodecs`,
+  `user32`, `gdi32`, `msimg32`).
 
 ## Commit messages
 
@@ -106,7 +114,9 @@ regsvr32 /s /n /i:user zig-out\bin\psd_preview.dll
 regsvr32 /u /s /n /i:auto zig-out\bin\psd_preview.dll
 ```
 
-Then confirm thumbnails in Explorer and the preview pane in the details pane.
+Then confirm thumbnails in Explorer and images inside its built-in Preview pane
+(Alt+P), with no separate preview window. The Details pane (Alt+Shift+P) is a
+different pane and does not host `IPreviewHandler`.
 For a rendering change, also check:
 
 - A transparent RGB document shows the checkerboard through the alpha channel.

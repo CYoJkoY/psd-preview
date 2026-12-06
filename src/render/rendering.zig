@@ -51,6 +51,27 @@ const HGDIOBJ = *opaque {};
 const HICON = *opaque {};
 const HINSTANCE = *opaque {};
 const HMODULE = opaque {};
+const GetWindowDpiContext = *const fn (HWND) callconv(.winapi) ?*anyopaque;
+const SetThreadDpiContext = *const fn (*anyopaque) callconv(.winapi) ?*anyopaque;
+const HostDpiContext = struct {
+    previous: *anyopaque,
+    restore: SetThreadDpiContext,
+};
+
+extern "kernel32" fn GetModuleHandleW(name: [*:0]const u16) callconv(.winapi) ?*HMODULE;
+extern "kernel32" fn GetProcAddress(module: *HMODULE, name: [*:0]const u8) callconv(.winapi) ?*const anyopaque;
+
+fn enterHostDpiContext(host: HWND) error{DpiContextFailed}!?HostDpiContext {
+    const module = GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("user32.dll")) orelse return null;
+    const get_context: GetWindowDpiContext = @ptrCast(GetProcAddress(module, "GetWindowDpiAwarenessContext") orelse return null);
+    const set_context: SetThreadDpiContext = @ptrCast(GetProcAddress(module, "SetThreadDpiAwarenessContext") orelse return null);
+    const context = get_context(host) orelse return error.DpiContextFailed;
+    return .{
+        .previous = set_context(context) orelse return error.DpiContextFailed,
+        .restore = set_context,
+    };
+}
+
 const CREATESTRUCT = extern struct {
     create_params: ?*anyopaque,
     instance: ?HINSTANCE,
@@ -277,6 +298,10 @@ fn windowProc(window: HWND, message: u32, wparam: usize, lparam: isize) callconv
 }
 
 pub fn updatePreviewWindow(handler: *Handler, recreate: bool) HRESULT {
+    const dpi_context = if (handler.host_window) |host| enterHostDpiContext(host) catch return abi.E_FAIL else null;
+    defer if (dpi_context) |context| {
+        _ = context.restore(context.previous);
+    };
     if (registerClass() != abi.S_OK) return abi.E_FAIL;
     if (handler.child_window != null and !recreate) {
         if (handler.child_window) |window| {
@@ -297,7 +322,7 @@ pub fn updatePreviewWindow(handler: *Handler, recreate: bool) HRESULT {
         0,
         @ptrCast(&window_class_name),
         @ptrCast(&window_class_name),
-        0x10000000 | 0x04000000,
+        0x40000000 | 0x10000000 | 0x04000000,
         rect.left,
         rect.top,
         width,

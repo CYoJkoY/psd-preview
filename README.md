@@ -64,7 +64,7 @@ regsvr32 /u /s /n /i:auto zig-out\bin\psd_preview.dll
 - Note: the Explorer thumbnail cache extract host cannot see handlers that are
   registered only under HKCU, so thumbnails in Explorer require machine-wide
   registration (an elevated install). Direct calls still work with an HKCU
-  registration, but Explorer thumbnails and the details pane preview will not
+  registration, but Explorer thumbnails and the Preview pane will not
   appear.
 - Calling `DllRegisterServer` / `DllUnregisterServer` directly (without
   `/i:`) uses `auto` mode.
@@ -109,9 +109,20 @@ are malformed return `E_FAIL`, so the shell falls back to the default icon.
 
 ## Preview pane
 
-The preview handler creates a child window inside the rectangle the host
-provides and paints it with GDI: a checkerboard shows transparency, and the
-composite is scaled with `HALFTONE` stretching.
+Select a PSD/PSB file in File Explorer and enable its built-in **Preview pane**
+with **Alt+P**. The image appears inside the pane on the right. This is separate
+from the **Details pane** (Alt+Shift+P), which shows file properties.
+
+The preview handler creates a `WS_CHILD` window inside the rectangle Explorer
+provides; it does not open a standalone preview window. It paints with GDI:
+a checkerboard shows transparency, and the composite is scaled with `HALFTONE`
+stretching.
+
+Window creation and resizing temporarily use the host window's DPI awareness
+context, then restore the calling thread's context. This keeps the image inside
+the pane when the isolated preview host and Explorer use different DPI contexts,
+without changing either process's DPI awareness. The DPI APIs are resolved at
+runtime so the DLL remains loadable on older Windows 10 versions.
 
 | Input | Behaviour |
 | :--- | :--- |

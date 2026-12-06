@@ -7,6 +7,8 @@ const thumbnail = @import("render/thumbnail.zig");
 const rendering = @import("render/rendering.zig");
 const wic = @import("render/wic.zig");
 const overlay = @import("render/overlay.zig");
+const abi = @import("com/abi.zig");
+const Handler = @import("com/handler.zig").Handler;
 
 test {
     _ = @import("render/thumbnail.zig");
@@ -665,6 +667,88 @@ const red_jpeg_fixture =
 
 extern "ole32" fn CoInitializeEx(reserved: ?*anyopaque, flags: u32) callconv(.winapi) i32;
 extern "ole32" fn CoUninitialize() callconv(.winapi) void;
+extern "shlwapi" fn SHCreateMemStream(data: [*]const u8, length: u32) callconv(.winapi) ?*abi.IStream;
+extern "user32" fn GetParent(window: abi.HWND) callconv(.winapi) ?abi.HWND;
+extern "user32" fn GetAncestor(window: abi.HWND, flags: u32) callconv(.winapi) ?abi.HWND;
+extern "user32" fn GetWindow(window: abi.HWND, command: u32) callconv(.winapi) ?abi.HWND;
+extern "user32" fn GetWindowRect(window: abi.HWND, rect: *abi.RECT) callconv(.winapi) i32;
+extern "user32" fn MapWindowPoints(from: ?abi.HWND, to: ?abi.HWND, points: *abi.RECT, count: u32) callconv(.winapi) i32;
+extern "user32" fn IsWindow(window: abi.HWND) callconv(.winapi) i32;
+extern "user32" fn GetWindowDpiAwarenessContext(window: abi.HWND) callconv(.winapi) ?*anyopaque;
+extern "user32" fn GetThreadDpiAwarenessContext() callconv(.winapi) ?*anyopaque;
+extern "user32" fn SetThreadDpiAwarenessContext(context: *anyopaque) callconv(.winapi) ?*anyopaque;
+extern "user32" fn AreDpiAwarenessContextsEqual(first: *anyopaque, second: *anyopaque) callconv(.winapi) i32;
+
+fn createPreviewTestHost() !abi.HWND {
+    const class_name = std.unicode.utf8ToUtf16LeStringLiteral("STATIC");
+    return rendering.user32.CreateWindowExW(0, class_name, class_name, 0, 0, 0, 640, 480, null, null, null, null) orelse error.CreateHostFailed;
+}
+
+fn expectEmbeddedPreview(handler: *Handler, host: abi.HWND, rect: abi.RECT) !abi.HWND {
+    const host_context = GetWindowDpiAwarenessContext(host) orelse return error.MissingHostDpiContext;
+    const previous_context = SetThreadDpiAwarenessContext(host_context) orelse return error.SetDpiContextFailed;
+    defer _ = SetThreadDpiAwarenessContext(previous_context);
+    const child = handler.child_window orelse return error.MissingPreviewWindow;
+    const style = rendering.user32.GetWindowLongPtrW(child, -16);
+    try std.testing.expect(style & 0x40000000 != 0);
+    try std.testing.expect(style & 0x80000000 == 0);
+    try std.testing.expectEqual(host, GetParent(child));
+    try std.testing.expectEqual(host, GetAncestor(child, 2));
+    try std.testing.expectEqual(@as(?abi.HWND, null), GetWindow(child, 4));
+    var bounds: abi.RECT = undefined;
+    try std.testing.expect(GetWindowRect(child, &bounds) != 0);
+    _ = MapWindowPoints(null, host, &bounds, 2);
+    try std.testing.expectEqualDeep(rect, bounds);
+    return child;
+}
+
+test "preview stays inside the host pane across DPI contexts resize and reparenting" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const initialized = CoInitializeEx(null, 0x2);
+    defer if (initialized >= 0) CoUninitialize();
+
+    const unaware_context: *anyopaque = @ptrFromInt(@as(usize, @bitCast(@as(isize, -1))));
+    const system_context: *anyopaque = @ptrFromInt(@as(usize, @bitCast(@as(isize, -2))));
+    const previous_context = SetThreadDpiAwarenessContext(unaware_context) orelse return error.SetDpiContextFailed;
+    defer _ = SetThreadDpiAwarenessContext(previous_context);
+    const host = try createPreviewTestHost();
+    defer _ = rendering.user32.DestroyWindow(host);
+    const replacement_host = try createPreviewTestHost();
+    defer _ = rendering.user32.DestroyWindow(replacement_host);
+    _ = SetThreadDpiAwarenessContext(system_context) orelse return error.SetDpiContextFailed;
+
+    var psd = std.ArrayList(u8).empty;
+    defer psd.deinit(allocator);
+    try grayscaleDocument(&psd, &.{});
+    const stream = SHCreateMemStream(psd.items.ptr, @intCast(psd.items.len)) orelse return error.CreateStreamFailed;
+    defer _ = stream.vtable.Release(stream);
+    const handler = try Handler.create(allocator);
+    defer _ = handler.initialize.vtable.Release(&handler.initialize);
+    try std.testing.expectEqual(abi.S_OK, handler.initialize.vtable.Initialize(&handler.initialize, stream, 0));
+
+    const preview = &handler.preview;
+    const rect = abi.RECT{ .left = 7, .top = 11, .right = 327, .bottom = 251 };
+    try std.testing.expectEqual(abi.S_OK, preview.vtable.SetWindow(preview, host, &rect));
+    try std.testing.expect(AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext().?, system_context) != 0);
+    _ = try expectEmbeddedPreview(handler, host, rect);
+    try std.testing.expectEqual(abi.S_OK, preview.vtable.DoPreview(preview));
+    try std.testing.expect(AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext().?, system_context) != 0);
+    const child = try expectEmbeddedPreview(handler, host, rect);
+    try std.testing.expect(handler.document != null);
+
+    const resized = abi.RECT{ .left = 13, .top = 17, .right = 213, .bottom = 197 };
+    try std.testing.expectEqual(abi.S_OK, preview.vtable.SetRect(preview, &resized));
+    try std.testing.expect(AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext().?, system_context) != 0);
+    try std.testing.expectEqual(child, try expectEmbeddedPreview(handler, host, resized));
+
+    try std.testing.expectEqual(abi.S_OK, preview.vtable.SetWindow(preview, replacement_host, &resized));
+    const replacement_child = try expectEmbeddedPreview(handler, replacement_host, resized);
+    try std.testing.expectEqual(abi.S_OK, preview.vtable.Unload(preview));
+    try std.testing.expectEqual(@as(?abi.HWND, null), handler.child_window);
+    try std.testing.expectEqual(@as(i32, 0), IsWindow(replacement_child));
+    try std.testing.expect(handler.document == null);
+}
 
 // Exercises the real Windows Imaging Component path, so a wrong vtable slot or
 // pixel format GUID fails the suite instead of only degrading thumbnails.

@@ -31,12 +31,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    for ([_][]const u8{ "ole32", "shlwapi", "windowscodecs" }) |library| {
+    for ([_][]const u8{ "ole32", "shlwapi", "windowscodecs", "user32", "gdi32", "msimg32" }) |library| {
         test_module.linkSystemLibrary(library, .{});
     }
     const tests = b.addTest(.{
         .root_module = test_module,
     });
     const run_tests = b.addRunArtifact(tests);
-    b.step("test", "Run PSD parser tests").dependOn(&run_tests.step);
+    b.step("test", "Run PSD parser and preview tests").dependOn(&run_tests.step);
 }
