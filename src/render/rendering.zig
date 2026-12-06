@@ -35,6 +35,20 @@ const POINT = extern struct {
     y: i32,
 };
 
+fn mousePoint(lparam: isize) POINT {
+    return .{
+        .x = @as(i16, @bitCast(@as(u16, @truncate(@as(usize, @bitCast(lparam)))))),
+        .y = @as(i16, @bitCast(@as(u16, @truncate(@as(usize, @bitCast(lparam)) >> 16)))),
+    };
+}
+
+test "mouse messages unpack signed 16 bit coordinates independently" {
+    try std.testing.expectEqualDeep(POINT{ .x = 100, .y = 200 }, mousePoint(0x00c80064));
+    try std.testing.expectEqualDeep(POINT{ .x = -20, .y = 200 }, mousePoint(0x00c8ffec));
+    try std.testing.expectEqualDeep(POINT{ .x = 100, .y = -30 }, mousePoint(0xffe20064));
+    try std.testing.expectEqualDeep(POINT{ .x = -20, .y = -30 }, mousePoint(@as(i32, @bitCast(@as(u32, 0xffe2ffec)))));
+}
+
 const PAINTSTRUCT = extern struct {
     hdc: ?HDC,
     erased: i32,
@@ -273,18 +287,18 @@ fn windowProc(window: HWND, message: u32, wparam: usize, lparam: isize) callconv
         WM_DPICHANGED, WM_DPICHANGED_AFTERPARENT => _ = user32.InvalidateRect(window, null, 1),
         WM_MOUSEWHEEL => {
             const wheel_delta: i16 = @bitCast(@as(u16, @truncate(wparam >> 16)));
-            var point = POINT{ .x = @truncate(lparam), .y = @truncate(lparam >> 16) };
+            var point = mousePoint(lparam);
             _ = user32.ScreenToClient(window, &point);
             handleWheel(handler, wheel_delta, point);
         },
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK => {
-            const point = POINT{ .x = @truncate(lparam), .y = @truncate(lparam >> 16) };
+            const point = mousePoint(lparam);
             handleMouseButton(handler, message, point);
             if (message == WM_LBUTTONDOWN) _ = user32.SetCapture(window);
             if (message == WM_LBUTTONUP) _ = user32.ReleaseCapture();
         },
         WM_MOUSEMOVE => {
-            const point = POINT{ .x = @truncate(lparam), .y = @truncate(lparam >> 16) };
+            const point = mousePoint(lparam);
             handleMouseMove(handler, point);
         },
         WM_NCDESTROY => {
@@ -453,29 +467,25 @@ fn effectiveSourceSize(handler: *Handler) ?struct { width: u32, height: u32 } {
 }
 
 pub fn handleWheel(handler: *Handler, wheel_delta: isize, point: POINT) void {
+    if (wheel_delta == 0) return;
     const size = effectiveSourceSize(handler) orelse return;
-    const old_scale = if (handler.view.fit) 1.0 else handler.view.viewport.scale;
-    const factor: f32 = if (wheel_delta > 0) 1.2 else 1.0 / 1.2;
-    const new_scale = std.math.clamp(old_scale * factor, config.min_zoom, config.max_zoom);
-    const source_width: f32 = @floatFromInt(size.width);
-    const source_height: f32 = @floatFromInt(size.height);
     var client: RECT = undefined;
-    if (handler.child_window) |window| _ = user32.GetClientRect(window, &client) else return;
-    const old_fit_scale = @min(@as(f32, @floatFromInt(client.right)) / source_width, @as(f32, @floatFromInt(client.bottom)) / source_height);
-    const old_scale_actual = if (handler.view.fit) @min(old_fit_scale, 1.0) else old_scale;
-    const origin_x = (@as(f32, @floatFromInt(client.right)) - source_width * old_scale_actual) / 2.0 + @as(f32, @floatFromInt(handler.view.viewport.offset_x));
-    const origin_y = (@as(f32, @floatFromInt(client.bottom)) - source_height * old_scale_actual) / 2.0 + @as(f32, @floatFromInt(handler.view.viewport.offset_y));
-    const local_x = @as(f32, @floatFromInt(point.x)) - origin_x;
-    const local_y = @as(f32, @floatFromInt(point.y)) - origin_y;
-    if (old_scale > 0.0) {
-        const fit_scale = @min(@as(f32, @floatFromInt(client.right)) / source_width, @as(f32, @floatFromInt(client.bottom)) / source_height);
-        const anchor_scale = if (handler.view.fit) @min(fit_scale, 1.0) else old_scale;
-        handler.view.viewport.offset_x = @intFromFloat(@as(f32, @floatFromInt(point.x)) - (local_x / anchor_scale) * new_scale - (@as(f32, @floatFromInt(client.right)) - source_width * new_scale) / 2.0);
-        handler.view.viewport.offset_y = @intFromFloat(@as(f32, @floatFromInt(point.y)) - (local_y / anchor_scale) * new_scale - (@as(f32, @floatFromInt(client.bottom)) - source_height * new_scale) / 2.0);
-    }
+    const window = handler.child_window orelse return;
+    if (user32.GetClientRect(window, &client) == 0) return;
+    const width = client.right - client.left;
+    const height = client.bottom - client.top;
+    const viewport = prepareView(handler, width, height, size.width, size.height) orelse return;
+    const factor: f32 = if (wheel_delta > 0) 1.2 else 1.0 / 1.2;
+    const new_scale = std.math.clamp(viewport.scale * factor, config.min_zoom, config.max_zoom);
+    if (new_scale == viewport.scale) return;
+    const ratio = new_scale / viewport.scale;
+    const output_width: i32 = @intFromFloat(@as(f32, @floatFromInt(size.width)) * new_scale);
+    const output_height: i32 = @intFromFloat(@as(f32, @floatFromInt(size.height)) * new_scale);
+    handler.view.viewport.offset_x = point.x - @as(i32, @intFromFloat(@round(@as(f32, @floatFromInt(point.x - viewport.offset_x)) * ratio))) - @divTrunc(width - output_width, 2);
+    handler.view.viewport.offset_y = point.y - @as(i32, @intFromFloat(@round(@as(f32, @floatFromInt(point.y - viewport.offset_y)) * ratio))) - @divTrunc(height - output_height, 2);
     handler.view.viewport.scale = new_scale;
     handler.view.fit = false;
-    if (handler.child_window) |window| _ = user32.InvalidateRect(window, null, 0);
+    _ = user32.InvalidateRect(window, null, 0);
 }
 
 pub fn handleMouseButton(handler: *Handler, message: u32, point: POINT) void {

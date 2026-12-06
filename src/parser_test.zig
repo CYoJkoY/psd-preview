@@ -678,6 +678,14 @@ extern "user32" fn GetWindowDpiAwarenessContext(window: abi.HWND) callconv(.wina
 extern "user32" fn GetThreadDpiAwarenessContext() callconv(.winapi) ?*anyopaque;
 extern "user32" fn SetThreadDpiAwarenessContext(context: *anyopaque) callconv(.winapi) ?*anyopaque;
 extern "user32" fn AreDpiAwarenessContextsEqual(first: *anyopaque, second: *anyopaque) callconv(.winapi) i32;
+extern "user32" fn SendMessageW(window: abi.HWND, message: u32, wparam: usize, lparam: isize) callconv(.winapi) isize;
+extern "user32" fn ClientToScreen(window: abi.HWND, point: *MouseTestPoint) callconv(.winapi) i32;
+
+const MouseTestPoint = extern struct { x: i32, y: i32 };
+
+fn mouseMessagePosition(horizontal: i16, vertical: i16) isize {
+    return @as(u32, @as(u16, @bitCast(horizontal))) | (@as(u32, @as(u16, @bitCast(vertical))) << 16);
+}
 
 fn createPreviewTestHost() !abi.HWND {
     const class_name = std.unicode.utf8ToUtf16LeStringLiteral("STATIC");
@@ -748,6 +756,62 @@ test "preview stays inside the host pane across DPI contexts resize and reparent
     try std.testing.expectEqual(@as(?abi.HWND, null), handler.child_window);
     try std.testing.expectEqual(@as(i32, 0), IsWindow(replacement_child));
     try std.testing.expect(handler.document == null);
+}
+
+test "preview mouse messages preserve dragging distances and zoom from the fitted scale" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const host = try createPreviewTestHost();
+    defer _ = rendering.user32.DestroyWindow(host);
+    var psd = std.ArrayList(u8).empty;
+    defer psd.deinit(allocator);
+    try grayscaleDocument(&psd, &.{});
+    const stream = SHCreateMemStream(psd.items.ptr, @intCast(psd.items.len)) orelse return error.CreateStreamFailed;
+    defer _ = stream.vtable.Release(stream);
+    const handler = try Handler.create(allocator);
+    defer _ = handler.initialize.vtable.Release(&handler.initialize);
+    try std.testing.expectEqual(abi.S_OK, handler.initialize.vtable.Initialize(&handler.initialize, stream, 0));
+    const preview = &handler.preview;
+    const rect = abi.RECT{ .left = 0, .top = 0, .right = 320, .bottom = 240 };
+    try std.testing.expectEqual(abi.S_OK, preview.vtable.SetWindow(preview, host, &rect));
+    try std.testing.expectEqual(abi.S_OK, preview.vtable.DoPreview(preview));
+    const child = handler.child_window orelse return error.MissingPreviewWindow;
+
+    const pixels = try allocator.alloc(u8, 1600 * 1200 * 4);
+    @memset(pixels, 255);
+    const document = &handler.document.?;
+    if (document.pixels) |previous_pixels| allocator.free(previous_pixels);
+    document.pixels = pixels;
+    document.width = 1600;
+    document.height = 1200;
+
+    _ = SendMessageW(child, 0x0201, 1, mouseMessagePosition(100, 100));
+    _ = SendMessageW(child, 0x0200, 1, mouseMessagePosition(120, 115));
+    _ = SendMessageW(child, 0x0202, 0, mouseMessagePosition(120, 115));
+    try std.testing.expectEqual(@as(i32, 20), handler.view.viewport.offset_x);
+    try std.testing.expectEqual(@as(i32, 15), handler.view.viewport.offset_y);
+    try std.testing.expect(!handler.view.dragging);
+
+    _ = SendMessageW(child, 0x0201, 1, mouseMessagePosition(120, 115));
+    _ = SendMessageW(child, 0x0200, 1, mouseMessagePosition(-10, -5));
+    _ = SendMessageW(child, 0x0202, 0, mouseMessagePosition(-10, -5));
+    try std.testing.expectEqual(@as(i32, -110), handler.view.viewport.offset_x);
+    try std.testing.expectEqual(@as(i32, -105), handler.view.viewport.offset_y);
+
+    handler.view = .{};
+    var point = MouseTestPoint{ .x = 80, .y = 60 };
+    try std.testing.expect(ClientToScreen(child, &point) != 0);
+    const position = mouseMessagePosition(@intCast(point.x), @intCast(point.y));
+    _ = SendMessageW(child, 0x020a, @as(usize, 120) << 16, position);
+    try std.testing.expect(!handler.view.fit);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.24), handler.view.viewport.scale, 0.00001);
+    try std.testing.expect(@abs(handler.view.viewport.offset_x - 16) <= 1);
+    try std.testing.expect(@abs(handler.view.viewport.offset_y - 12) <= 1);
+
+    _ = SendMessageW(child, 0x020a, @as(usize, @as(u16, @bitCast(@as(i16, -120)))) << 16, position);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), handler.view.viewport.scale, 0.00001);
+    try std.testing.expect(@abs(handler.view.viewport.offset_x) <= 1);
+    try std.testing.expect(@abs(handler.view.viewport.offset_y) <= 1);
 }
 
 // Exercises the real Windows Imaging Component path, so a wrong vtable slot or
